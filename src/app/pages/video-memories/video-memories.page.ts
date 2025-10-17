@@ -10,7 +10,7 @@ import {
   ViewChildren,
   NgZone,
 } from '@angular/core';
-import { ActionSheetController, AlertController, Platform } from '@ionic/angular';
+import { ActionSheetController, AlertController, Platform, ToastController } from '@ionic/angular';
 import { Filesystem, Directory } from '@capacitor/filesystem';
 import { Capacitor } from '@capacitor/core';
 import { FirebaseService } from '../../services/firebase.service';
@@ -78,6 +78,7 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
     private zone: NgZone,
     private actionSheetCtrl: ActionSheetController,
     private alertCtrl: AlertController,
+    private toastCtrl: ToastController,
     private firebaseService: FirebaseService,
   ) {}
 
@@ -252,14 +253,21 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
     const saved = await this.saveVideoFile(file, (label ?? '').trim() || undefined);
 
     // Try to persist in Firebase userFlashcards/videoMemories (duplicate-safe)
+    let firebaseId: string | null = null;
     try {
-      await this.firebaseService.saveVideoMemory({
+      firebaseId = await this.firebaseService.saveVideoMemory({
         title: saved.label || saved.id,
         videoURL: saved.src,
         poster: undefined
       });
+      console.log('✅ Video saved to Firebase with ID:', firebaseId);
     } catch (e: any) {
       console.warn('Video memory cloud save skipped:', e?.message || e);
+    }
+
+    // Update the saved video with Firebase ID if available
+    if (firebaseId) {
+      saved.id = firebaseId; // Use Firebase ID for proper update/delete operations
     }
 
     // Newest first locally
@@ -289,39 +297,73 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
   async saveEdit(realIdx: number) {
     if (this.editingIndex !== realIdx) return;
     const newLabel = (this.editLabel || '').trim();
-    this.videos[realIdx].label = newLabel || undefined;
     
-    // Update Firebase if this is a Firebase video memory
-    try {
-      const video = this.videos[realIdx];
-      if (video.src && video.src.startsWith('http')) {
-        // This is a Firebase video memory, update it in Firebase
-        await this.firebaseService.updateUserVideo(video.id, { label: newLabel });
-        console.log('✅ Video updated in Firebase:', video.id);
-      }
-    } catch (error) {
-      console.error('❌ Failed to update video in Firebase:', error);
-      // Continue with local update even if Firebase fails
+    if (!newLabel) {
+      await this.toast('Please enter a label', 'warning');
+      return;
     }
 
-    // Dispatch global event to notify other pages
     try {
       const video = this.videos[realIdx];
-      window.dispatchEvent(new CustomEvent('video-updated', { 
-        detail: { 
-          videoId: video.id, 
-          label: newLabel,
-          src: video.src
-        } 
-      }));
+      
+      // Log video details for debugging
+      this.logVideoDetails(video, 'UPDATE');
+      
+      // Update Firebase if this is a Firebase video memory
+      try {
+        // Check if this video has a vm_ prefixed ID (indicating it's in Firebase)
+        if (video.id && video.id.startsWith('vm_')) {
+          // This is definitely a Firebase video memory, update it directly
+          await this.firebaseService.updateVideoMemory(video.id, { title: newLabel });
+          console.log('✅ Video updated in Firebase:', video.id);
+        } else if (video.src && video.src.startsWith('http')) {
+          // This is a remote video, try to update by URL
+          await this.updateVideoByUrl(video.src, newLabel);
+          console.log('✅ Video updated in Firebase by URL:', video.src);
+        } else {
+          // For local videos with vm_ IDs, try direct update even with blob URLs
+          console.log('Attempting to update local video with vm_ ID:', video.id);
+          try {
+            await this.firebaseService.updateVideoMemory(video.id, { title: newLabel });
+            console.log('✅ Video updated in Firebase:', video.id);
+          } catch (error) {
+            console.error('Direct update failed, trying URL search:', error);
+            // Fallback: try to find by any available identifier
+            if (video.src) {
+              await this.updateVideoByUrl(video.src, newLabel);
+            }
+          }
+        }
+      } catch (error) {
+        console.error('❌ Failed to update video in Firebase:', error);
+        // Continue with local update even if Firebase fails
+      }
+
+      // Update local data
+      this.videos[realIdx].label = newLabel;
+
+      // Dispatch global event to notify other pages
+      try {
+        window.dispatchEvent(new CustomEvent('video-updated', { 
+          detail: { 
+            videoId: video.id, 
+            label: newLabel,
+            src: video.src
+          } 
+        }));
+      } catch (error) {
+        console.error('Failed to dispatch video-updated event:', error);
+      }
+
+      this.editingIndex = null;
+      this.editLabel = '';
+      await this.persistMetadata();
+      this.cdr.detectChanges();
+      await this.toast('Video updated successfully', 'success');
     } catch (error) {
-      console.error('Failed to dispatch video-updated event:', error);
+      console.error('Update failed:', error);
+      await this.toast('Update failed', 'danger');
     }
-    
-    this.editingIndex = null;
-    this.editLabel = '';
-    await this.persistMetadata();
-    this.cdr.detectChanges();
   }
 
   cancelEdit() {
@@ -353,30 +395,90 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
 
     const confirm = await this.alertCtrl.create({
       header: 'Delete video?',
-      message: 'This will remove the video from your device.',
+      message: `Remove "${item.label || 'this video'}" from your memories?`,
       buttons: [
         { text: 'Cancel', role: 'cancel' },
-        { text: 'Delete', role: 'destructive' },
+        { text: 'Delete', role: 'destructive', handler: () => this.performDeleteVideo(ri) }
       ],
       backdropDismiss: true,
     });
     await confirm.present();
-    const res = await confirm.onDidDismiss();
-    if (res.role !== 'destructive') return;
+  }
 
-    try { await Filesystem.deleteFile({ path: item.path, directory: Directory.Data }); } catch {}
+  private async performDeleteVideo(realIdx: number) {
+    try {
+      const video = this.videos[realIdx];
+      if (!video) return;
 
-    this.videos.splice(ri, 1);
-    this.prepareProgress();
-    this.rebuildDisplay();
+      // Log video details for debugging
+      this.logVideoDetails(video, 'DELETE');
 
-    if (this.expandedTitleIndex === displayIdx) this.expandedTitleIndex = null;
+      // Attempt to remove local file if present
+      try { 
+        if (video.path) await Filesystem.deleteFile({ path: video.path, directory: Directory.Data }); 
+      } catch (error) {
+        // ignore local delete errors
+      }
 
-    await this.persistMetadata();
-    this.cdr.detectChanges();
+      // Delete from Firebase if this is a Firebase video memory
+      try {
+        // Check if this video has a vm_ prefixed ID (indicating it's in Firebase)
+        if (video.id && video.id.startsWith('vm_')) {
+          // This is definitely a Firebase video memory, delete it directly
+          await this.firebaseService.deleteVideoMemory(video.id);
+          console.log('✅ Video deleted from Firebase:', video.id);
+        } else if (video.src && video.src.startsWith('http')) {
+          // This is a remote video, try to delete by URL
+          await this.deleteVideoByUrl(video.src);
+          console.log('✅ Video deleted from Firebase by URL:', video.src);
+        } else {
+          // For local videos with vm_ IDs, try direct delete even with blob URLs
+          console.log('Attempting to delete local video with vm_ ID:', video.id);
+          try {
+            await this.firebaseService.deleteVideoMemory(video.id);
+            console.log('✅ Video deleted from Firebase:', video.id);
+          } catch (error) {
+            console.error('Direct delete failed, trying URL search:', error);
+            // Fallback: try to find by any available identifier
+            if (video.src) {
+              await this.deleteVideoByUrl(video.src);
+            }
+          }
+        }
+      } catch (error) {
+        console.error('❌ Failed to delete video from Firebase:', error);
+        // Continue with local deletion even if Firebase fails
+      }
 
-    // Keep scroll stable
-    setTimeout(() => this.jumpToPage(this.videos.length > 1 ? 1 : 0), 0);
+      // Update local arrays
+      this.videos.splice(realIdx, 1);
+      this.prepareProgress();
+      this.rebuildDisplay();
+
+      // Dispatch global event to notify other pages
+      try {
+        window.dispatchEvent(new CustomEvent('video-deleted', { 
+          detail: { 
+            videoId: video.id, 
+            label: video.label,
+            src: video.src
+          } 
+        }));
+      } catch (error) {
+        console.error('Failed to dispatch video-deleted event:', error);
+      }
+
+      // Persist changes
+      await this.persistMetadata();
+      this.cdr.detectChanges();
+
+      // Keep scroll stable
+      setTimeout(() => this.jumpToPage(this.videos.length > 1 ? 1 : 0), 0);
+      await this.toast('Video deleted', 'success');
+    } catch (error) {
+      console.error('Delete failed:', error);
+      await this.toast('Delete failed', 'danger');
+    }
   }
 
   /* ---------- Video controls ---------- */
@@ -603,6 +705,112 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
     return (data?.values?.label ?? '') as string;
   }
 
+  // ===== Toast helper =====
+  private async toast(message: string, color: 'success' | 'warning' | 'danger' | 'primary' = 'primary') {
+    const t = await this.toastCtrl.create({
+      message,
+      color,
+      duration: 1700,
+      position: 'bottom'
+    });
+    await t.present();
+  }
+
+  // ===== Firebase helper methods =====
+  private logVideoDetails(video: VideoView, operation: string) {
+    console.log(`🔍 ${operation} - Video Details:`, {
+      id: video.id,
+      idPrefix: video.id ? video.id.substring(0, 3) : 'none',
+      src: video.src,
+      srcType: video.src ? (video.src.startsWith('http') ? 'http' : 'blob') : 'none',
+      label: video.label,
+      path: video.path
+    });
+  }
+
+  private async updateVideoByUrl(videoUrl: string, newLabel: string): Promise<void> {
+    try {
+      // Try to find the video in Firebase by videoURL and update it
+      // This handles cases where local videos were uploaded to Firebase but have different IDs
+      const user = this.firebaseService['getCurrentUser']();
+      if (!user) return;
+
+      // Import Firestore methods dynamically to avoid circular dependencies
+      const { collection, query, where, getDocs, updateDoc, doc } = await import('@angular/fire/firestore');
+      const firestore = this.firebaseService['firestore'];
+
+      // Search in videoMemories collection
+      const videoMemoriesRef = collection(firestore, 'users', user.uid, 'userFlashcards', 'videoMemories', 'cards');
+      const videoMemoriesQuery = query(videoMemoriesRef, where('videoURL', '==', videoUrl));
+      const videoMemoriesSnap = await getDocs(videoMemoriesQuery);
+
+      if (!videoMemoriesSnap.empty) {
+        const doc = videoMemoriesSnap.docs[0];
+        await updateDoc(doc.ref, { title: newLabel });
+        console.log('✅ Updated video memory by URL:', doc.id);
+        return;
+      }
+
+      // Search in user videos collection
+      const userVideosRef = collection(firestore, 'users', user.uid, 'videos');
+      const userVideosQuery = query(userVideosRef, where('videoURL', '==', videoUrl));
+      const userVideosSnap = await getDocs(userVideosQuery);
+
+      if (!userVideosSnap.empty) {
+        const doc = userVideosSnap.docs[0];
+        await updateDoc(doc.ref, { label: newLabel });
+        console.log('✅ Updated user video by URL:', doc.id);
+        return;
+      }
+
+      console.log('No Firebase document found for video URL:', videoUrl);
+    } catch (error) {
+      console.error('Failed to update video by URL:', error);
+      throw error;
+    }
+  }
+
+  private async deleteVideoByUrl(videoUrl: string): Promise<void> {
+    try {
+      // Try to find the video in Firebase by videoURL and delete it
+      const user = this.firebaseService['getCurrentUser']();
+      if (!user) return;
+
+      // Import Firestore methods dynamically
+      const { collection, query, where, getDocs, deleteDoc } = await import('@angular/fire/firestore');
+      const firestore = this.firebaseService['firestore'];
+
+      // Search in videoMemories collection
+      const videoMemoriesRef = collection(firestore, 'users', user.uid, 'userFlashcards', 'videoMemories', 'cards');
+      const videoMemoriesQuery = query(videoMemoriesRef, where('videoURL', '==', videoUrl));
+      const videoMemoriesSnap = await getDocs(videoMemoriesQuery);
+
+      if (!videoMemoriesSnap.empty) {
+        const doc = videoMemoriesSnap.docs[0];
+        await this.firebaseService.deleteVideoMemory(doc.id);
+        console.log('✅ Deleted video memory by URL:', doc.id);
+        return;
+      }
+
+      // Search in user videos collection
+      const userVideosRef = collection(firestore, 'users', user.uid, 'videos');
+      const userVideosQuery = query(userVideosRef, where('videoURL', '==', videoUrl));
+      const userVideosSnap = await getDocs(userVideosQuery);
+
+      if (!userVideosSnap.empty) {
+        const doc = userVideosSnap.docs[0];
+        await this.firebaseService.deleteUserVideo(doc.id);
+        console.log('✅ Deleted user video by URL:', doc.id);
+        return;
+      }
+
+      console.log('No Firebase document found for video URL:', videoUrl);
+    } catch (error) {
+      console.error('Failed to delete video by URL:', error);
+      throw error;
+    }
+  }
+
   // ===== Gallery functionality =====
   openDetailView(video: VideoView, index: number) {
     this.selectedVideo = video;
@@ -670,34 +878,57 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
       message: `Remove "${video.label || 'this video'}" from your memories?`,
       buttons: [
         { text: 'Cancel', role: 'cancel' },
-        { text: 'Delete', role: 'destructive', handler: () => this.performDeleteVideo(index) }
+        { text: 'Delete', role: 'destructive', handler: () => this.performDeleteVideoFromGallery(index) }
       ]
     });
     await alert.present();
   }
 
-  private async performDeleteVideo(index: number) {
+  private async performDeleteVideoFromGallery(index: number) {
     try {
       const video = this.videos[index];
       if (!video) return;
 
-      // Remove file from filesystem
-      try { 
-        await Filesystem.deleteFile({ path: video.path, directory: Directory.Data }); 
-      } catch (error) {
-        console.error('Failed to delete local file:', error);
+      // Log video details for debugging
+      this.logVideoDetails(video, 'DELETE_FROM_GALLERY');
+
+      // If this item references a local file, attempt to remove local file
+      if (video.path) {
+        try { 
+          await Filesystem.deleteFile({ path: video.path, directory: Directory.Data }); 
+        } catch (error) {
+          // ignore local delete errors
+        }
       }
 
-      // Delete from Firebase if it's a Firebase video memory
+      // Delete from Firebase if this is a Firebase video memory
       try {
-        // Check if this is a Firebase video memory (has videoURL instead of local path)
-        if (video.src && video.src.startsWith('http')) {
-          // This is a Firebase video memory, delete it from Firebase
-          await this.firebaseService.deleteUserVideo(video.id);
+        // Check if this video has a vm_ prefixed ID (indicating it's in Firebase)
+        if (video.id && video.id.startsWith('vm_')) {
+          // This is definitely a Firebase video memory, delete it directly
+          await this.firebaseService.deleteVideoMemory(video.id);
           console.log('✅ Video deleted from Firebase:', video.id);
+        } else if (video.src && video.src.startsWith('http')) {
+          // This is a remote video, try to delete by URL
+          await this.deleteVideoByUrl(video.src);
+          console.log('✅ Video deleted from Firebase by URL:', video.src);
+        } else {
+          // For local videos with vm_ IDs, try direct delete even with blob URLs
+          console.log('Attempting to delete local video with vm_ ID:', video.id);
+          try {
+            await this.firebaseService.deleteVideoMemory(video.id);
+            console.log('✅ Video deleted from Firebase:', video.id);
+          } catch (error) {
+            console.error('Direct delete failed, trying URL search:', error);
+            // Fallback: try to find by any available identifier
+            if (video.src) {
+              await this.deleteVideoByUrl(video.src);
+            }
+          }
         }
       } catch (error) {
         console.error('❌ Failed to delete video from Firebase:', error);
+        // Continue with local deletion even if Firebase fails
       }
 
       // Update local arrays
@@ -726,8 +957,10 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
       // Persist changes
       await this.persistMetadata();
       this.cdr.detectChanges();
+      await this.toast('Video deleted', 'success');
     } catch (error) {
       console.error('Failed to delete video:', error);
+      await this.toast('Delete failed', 'danger');
     }
   }
 }

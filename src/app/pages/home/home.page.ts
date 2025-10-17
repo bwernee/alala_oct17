@@ -194,20 +194,28 @@ export class HomePage implements OnInit, OnDestroy {
     try {
       // Try to get user name from Firebase service first
       const user = this.firebaseService.getCurrentUser();
-    this.userName = user?.displayName || 'Guest';
+      this.userName = user?.displayName || '';
 
-      
-      // Fallback to local storage
+      // If displayName not set, try Firestore profile document
+      if (!this.userName) {
+        try {
+          const profile = await this.firebaseService.getUserProfile();
+          if (profile) {
+            this.userName = profile.name || profile.caregiverInfo?.name || profile.patientInfo?.name || '';
+            if (profile.photo) this.userPhoto = profile.photo;
+          }
+        } catch (e) {
+          // ignore
+        }
+      }
+
+      // Fallback to local storage if still empty
       if (!this.userName) {
         const raw = localStorage.getItem('userData');
         const data = raw ? JSON.parse(raw) : {};
         this.userName = data?.name || data?.caregiverInfo?.name || data?.patientInfo?.name || 'User';
+        this.userPhoto = this.userPhoto || data?.photo || '';
       }
-      
-      // Get user photo from local storage (could be enhanced to store in Firebase)
-      const raw = localStorage.getItem('userData');
-      const data = raw ? JSON.parse(raw) : {};
-      this.userPhoto = data?.photo || '';
       
       console.log(`🏠 Home page: Loaded profile for ${this.userName}`);
     } catch (e) {

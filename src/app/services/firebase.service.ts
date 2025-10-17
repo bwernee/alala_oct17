@@ -3,7 +3,7 @@ import { Injectable, inject } from '@angular/core';
 import { Auth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, User } from '@angular/fire/auth';
 import { Firestore, doc, setDoc, getDoc, addDoc, collection, query, where, orderBy, limit, getDocs, updateDoc, deleteDoc, writeBatch } from '@angular/fire/firestore';
 import { onSnapshot, Unsubscribe } from '@firebase/firestore';
-import { Storage, ref, uploadBytes, getDownloadURL, deleteObject } from '@angular/fire/storage';
+import { Storage, ref, uploadBytesResumable, uploadBytes, getDownloadURL, deleteObject } from '@angular/fire/storage';
 
 // Database structure interfaces
 interface UserData {
@@ -713,19 +713,83 @@ export class FirebaseService {
 
   // ===== VIDEOS (Firebase Storage + Firestore metadata) =====
   /** Upload a user video to Firebase Storage and create metadata under users/{uid}/videos */
-  async uploadUserVideo(file: Blob, label?: string): Promise<{ id: string; downloadURL: string; createdAt: number; storagePath: string; label?: string; }> {
+  async uploadUserVideo(file: Blob, label?: string, progressCb?: (percent: number) => void): Promise<{ id: string; downloadURL: string; createdAt: number; storagePath: string; label?: string; }> {
     const user = this.getCurrentUser();
     if (!user) throw new Error('User not authenticated');
 
     const id = `vid_${Date.now()}_${Math.random().toString(36).slice(2,8)}`;
     const path = `videos/${id}.mp4`;
     const storageRef = ref(this.storage, `users/${user.uid}/${path}`);
-    const snapshot = await uploadBytes(storageRef, file);
-    const url = await getDownloadURL(snapshot.ref);
 
+    // Use resumable upload to provide progress events and more robust network handling
+    return await new Promise(async (resolve, reject) => {
+      try {
+        const uploadTask: any = uploadBytesResumable(storageRef, file as any);
+        uploadTask.on('state_changed', (snapshot: any) => {
+          try {
+            const percent = snapshot.totalBytes ? Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100) : 0;
+            if (progressCb) progressCb(percent);
+          } catch (e) { /* ignore progress errors */ }
+        }, (err: any) => {
+          reject(err);
+        }, async () => {
+          try {
+            const url = await getDownloadURL(uploadTask.snapshot.ref);
+            const meta = { id, userId: user.uid, storagePath: path, downloadURL: url, label: label || null, createdAt: Date.now() } as any;
+            await setDoc(doc(this.firestore, 'users', user.uid, 'videos', id), this.sanitizeForFirestore(meta));
+            resolve({ id, downloadURL: url, createdAt: meta.createdAt, storagePath: path, label });
+          } catch (e) { reject(e); }
+        });
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  /** Generic helper: upload a blob to Storage at a specified key under users/{uid}/{key} and return downloadURL and storagePath */
+  async uploadFileToStorage(keyPath: string, file: Blob, progressCb?: (percent: number) => void): Promise<{ downloadURL: string; storagePath: string }> {
+    const user = this.getCurrentUser();
+    if (!user) throw new Error('User not authenticated');
+    const storageRef = ref(this.storage, `users/${user.uid}/${keyPath}`);
+    return await new Promise((resolve, reject) => {
+      try {
+        const uploadTask: any = uploadBytesResumable(storageRef, file as any);
+        uploadTask.on('state_changed', (snapshot: any) => {
+          try {
+            const percent = snapshot.totalBytes ? Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100) : 0;
+            if (progressCb) progressCb(percent);
+          } catch (e) {}
+        }, (err: any) => reject(err), async () => {
+          try {
+            const url = await getDownloadURL(uploadTask.snapshot.ref);
+            resolve({ downloadURL: url, storagePath: keyPath });
+          } catch (e) { reject(e); }
+        });
+      } catch (err) { reject(err); }
+    });
+  }
+
+  /** Simple fast upload (non-resumable) to Storage and write metadata under users/{uid}/videos/{id} */
+  async uploadUserVideoFast(file: Blob, label?: string): Promise<{ id: string; downloadURL: string; createdAt: number; storagePath: string; label?: string; }> {
+    const user = this.getCurrentUser();
+    if (!user) throw new Error('User not authenticated');
+
+    const id = `vid_${Date.now()}_${Math.random().toString(36).slice(2,8)}`;
+    const path = `videos/${id}.mp4`;
+    const storageRef = ref(this.storage, `users/${user.uid}/${path}`);
+    // Non-resumable upload (uploadBytes) is fast for smaller files and simpler to use
+    const snapshot = await uploadBytes(storageRef, file as any);
+    const url = await getDownloadURL(snapshot.ref);
     const meta = { id, userId: user.uid, storagePath: path, downloadURL: url, label: label || null, createdAt: Date.now() } as any;
     await setDoc(doc(this.firestore, 'users', user.uid, 'videos', id), this.sanitizeForFirestore(meta));
     return { id, downloadURL: url, createdAt: meta.createdAt, storagePath: path, label };
+  }
+
+  /** Delete a storage object at users/{uid}/{storagePath} */
+  async deleteStoragePath(storagePath: string): Promise<void> {
+    const user = this.getCurrentUser();
+    if (!user) throw new Error('User not authenticated');
+    try { await deleteObject(ref(this.storage, `users/${user.uid}/${storagePath}`)); } catch (e) { /* ignore */ }
   }
 
   /** Subscribe to user's videos metadata for realtime updates */
@@ -761,7 +825,7 @@ export class FirebaseService {
 
   // ===== VIDEO MEMORIES inside userFlashcards =====
   /** Save a video memory under users/{uid}/userFlashcards/videoMemories/cards with duplicate prevention */
-  async saveVideoMemory(input: { title: string; videoURL: string; poster?: string | null }): Promise<string> {
+  async saveVideoMemory(input: { title: string; description?: string | null; videoURL: string; poster?: string | null; storagePath?: string | null }): Promise<string> {
     const user = this.getCurrentUser();
     if (!user) throw new Error('User not authenticated');
 
@@ -769,7 +833,7 @@ export class FirebaseService {
     const videoURL = (input.videoURL || '').toString().trim();
     if (!title || !videoURL) throw new Error('Title and video URL are required');
 
-    const colRef = collection(this.firestore, 'users', user.uid, 'userFlashcards', 'videoMemories', 'cards');
+  const colRef = collection(this.firestore, 'users', user.uid, 'userFlashcards', 'videoMemories', 'cards');
     // Duplicate check by title OR videoURL
     const [byTitleSnap, byUrlSnap] = await Promise.all([
       getDocs(query(colRef, where('titleLower', '==', title.toLowerCase()))),
@@ -785,8 +849,10 @@ export class FirebaseService {
       userId: user.uid,
       title,
       titleLower: title.toLowerCase(),
+      description: input.description || null,
       videoURL,
       poster: input.poster || null,
+      storagePath: input.storagePath || null,
       createdAt: Date.now(),
       category: 'videoMemories'
     });
@@ -803,6 +869,70 @@ export class FirebaseService {
       const list = snap.docs.map(d => d.data() as any).map(v => ({ id: v.id, title: v.title, videoURL: v.videoURL, poster: v.poster || undefined, createdAt: v.createdAt }));
       onChange(list);
     });
+  }
+
+  /** Update a video memory document under users/{uid}/userFlashcards/videoMemories/cards/{id} */
+  async updateVideoMemory(videoMemoryId: string, updates: Partial<{ title?: string; description?: string | null; videoURL?: string; poster?: string | null; storagePath?: string | null }>): Promise<void> {
+    const user = this.getCurrentUser();
+    if (!user) throw new Error('User not authenticated');
+
+    const docRef = doc(this.firestore, 'users', user.uid, 'userFlashcards', 'videoMemories', 'cards', videoMemoryId);
+    try {
+      const snap = await getDoc(docRef);
+      const prev: any = snap.exists() ? snap.data() : null;
+      if (snap.exists()) {
+        // If a new storagePath is provided, attempt to delete previous storagePath
+        if (updates.storagePath && prev && prev.storagePath && prev.storagePath !== updates.storagePath) {
+          try { await deleteObject(ref(this.storage, `users/${user.uid}/${prev.storagePath}`)); } catch (e) { /* ignore */ }
+        }
+        await updateDoc(docRef, this.sanitizeForFirestore(updates));
+      } else {
+        // Upsert merge so UI/editor changes are persisted even if doc wasn't created in this branch
+        await setDoc(docRef, this.sanitizeForFirestore({ ...updates, id: videoMemoryId, userId: user.uid, createdAt: Date.now() }), { merge: true } as any);
+      }
+    } catch (error) {
+      console.error('updateVideoMemory failed:', error);
+      throw error;
+    }
+  }
+
+  /** Delete a video memory and associated activity entries (if any) */
+  async deleteVideoMemory(videoMemoryId: string): Promise<void> {
+    const user = this.getCurrentUser();
+    if (!user) throw new Error('User not authenticated');
+
+    const batch = writeBatch(this.firestore);
+    const docRef = doc(this.firestore, 'users', user.uid, 'userFlashcards', 'videoMemories', 'cards', videoMemoryId);
+    let hasOps = false;
+
+    try {
+      const snap = await getDoc(docRef);
+      const meta: any = snap.exists() ? snap.data() : null;
+      if (snap.exists()) {
+        // Delete associated storage file if present
+        if (meta && meta.storagePath) {
+          try { await deleteObject(ref(this.storage, `users/${user.uid}/${meta.storagePath}`)); } catch (e) { /* ignore */ }
+        }
+        batch.delete(docRef);
+        hasOps = true;
+      }
+
+      // Delete any activities referencing this video memory
+      const actsQ = query(collection(this.firestore, 'users', user.uid, 'activities'), where('cardId', '==', videoMemoryId));
+      const actsSnap = await getDocs(actsQ);
+      for (const a of actsSnap.docs) {
+        const progSnap = await getDocs(collection(this.firestore, 'users', user.uid, 'activities', a.id, 'progress'));
+        progSnap.docs.forEach(p => { batch.delete(p.ref); hasOps = true; });
+        batch.delete(a.ref);
+        hasOps = true;
+      }
+
+      if (hasOps) await batch.commit();
+      else console.info('deleteVideoMemory: nothing to delete for', videoMemoryId);
+    } catch (error) {
+      console.error('deleteVideoMemory failed:', error);
+      throw error;
+    }
   }
 
   // ===== GLOBAL SYNCHRONIZATION =====
